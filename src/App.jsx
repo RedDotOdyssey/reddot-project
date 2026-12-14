@@ -290,6 +290,19 @@ function syncCheckinToSheet(regId) {
   }).catch(() => {});
 }
 
+// 把"删除活动"立刻、单独同步到服务器（而不是等下一次整体保存时顺带传过去）：
+// 服务器收到后会马上把这个活动从共享数据里拿掉，并记进"已删除名单"。
+// 这样即使别的浏览器标签页当时还没刷新、手里还留着这个活动，之后它做了什么改动
+// 触发整体保存时，服务器也会主动把这个已删除的活动过滤掉，不会死而复生。
+function syncDeleteEventToSheet(eventId) {
+  if (!GOOGLE_SHEET_WEBHOOK_URL) return;
+  fetchWithTimeout(GOOGLE_SHEET_WEBHOOK_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ action: "deleteEvent", eventId }),
+  }).catch(() => {});
+}
+
 // 自动翻译：把一份中文内容（比如活动标题/介绍）交给后台翻译成英文，供切换语言时显示。
 // texts 是一个 {字段名: 文字} 的对象，一次可以传好几个字段一起翻译，减少请求次数。
 // 翻译失败（网络问题等）时返回空对象，调用方应该在拿不到翻译结果时，退回显示原文，不阻断发布/保存流程。
@@ -2203,6 +2216,7 @@ export default function App() {
     const ok = window.confirm(t(`确定要删除「${title}」吗？此操作不可撤销。`, `Delete "${title}"? This cannot be undone.`));
     if (!ok) return;
     setEvents((evs) => evs.filter((e) => e.id !== id));
+    syncDeleteEventToSheet(id); // 立刻单独通知服务器删除，不依赖之后的整体保存（见该函数说明）
     notify(t("活动已删除", "Event deleted"));
   };
 

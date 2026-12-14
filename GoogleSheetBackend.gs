@@ -54,6 +54,9 @@ function doPost(e) {
     if (data.action === "checkin") {
       return handleCheckin(data);
     }
+    if (data.action === "deleteEvent") {
+      return deleteEventServer(data.eventId);
+    }
 
     // 没有 action 字段的请求，按"报名信息"处理（原有逻辑）
     return handleRegistration(data);
@@ -342,7 +345,21 @@ function handleCheckin(data) {
   return jsonOutput({ success: false, message: "未找到匹配的报名记录" });
 }
 
-function saveAppData(payload) {
+// 读取 AppData 表里现在真正存着的那份数据（不经过任何合并处理，就是服务器上的原始现状）
+function readStoredAppData_() {
+  var sheet = getAppDataSheet_();
+  var rows = sheet.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    if (rows[i][0] === "shared") {
+      var raw = rows[i][1];
+      return raw ? JSON.parse(raw) : null;
+    }
+  }
+  return null;
+}
+
+// 把一份数据整个写进 AppData 表的 "shared" 这一行（找不到就新建一行）
+function writeStoredAppData_(payload) {
   var sheet = getAppDataSheet_();
   var rows = sheet.getDataRange().getValues();
   var rowIndex = -1;
@@ -359,6 +376,67 @@ function saveAppData(payload) {
     sheet.getRange(rowIndex, 2).setValue(json);
     sheet.getRange(rowIndex, 3).setValue(new Date());
   }
+}
+
+/**
+ * 关键修复（2026-12）：解决"刚添加的活动，过一会儿自己消失"的问题。
+ *
+ * 根本原因：App 每次有任何改动（哪怕只是客人报名时顺手更新一下已报名人数）
+ * 都会把当前这个浏览器标签页内存里的"整份活动列表"原样覆盖写回这张表。
+ * 如果某个标签页是在新活动被加进去"之前"就已经打开、一直没刷新，
+ * 它后来做任何改动都会用它那份"旧的、还没有新活动"的列表把新活动悄悄冲掉。
+ *
+ * 修复思路：保存时不再无条件相信、覆盖传过来的数据，而是先跟服务器上
+ * 现在真正存着的数据做一次比对：
+ *   1）服务器上有、但这次传来的数据里没有的活动 —— 只要不是被"明确删除"过的，
+ *      就自动把它补回去（这就是防止新活动消失的关键）；
+ *   2）如果某个活动是被管理员通过"删除"按钮明确删除过的（见 deleteEventServer），
+ *      那即使某个还没刷新的旧标签页手里还留着这个活动、之后又把它传回来，
+ *      也会被过滤掉，不会死而复生。
+ * "明确删除过的活动ID列表"随这份数据一起存在 payload._deletedIds 里，
+ * 前端不认识这个字段，会直接忽略，所以每次合并时都要把它原样保留、延续下去。
+ */
+function saveAppData(payload) {
+  var current = readStoredAppData_();
+  var deletedIds = (current && current._deletedIds) || [];
+  var deletedSet = {};
+  for (var d = 0; d < deletedIds.length; d++) deletedSet[String(deletedIds[d])] = true;
+
+  var incomingEvents = (payload && payload.events) || [];
+  var incomingIds = {};
+  var mergedEvents = [];
+  for (var k = 0; k < incomingEvents.length; k++) {
+    var ev = incomingEvents[k];
+    var evId = String(ev.id);
+    incomingIds[evId] = true;
+    if (deletedSet[evId]) continue; // 这个活动已经被明确删除过，不让它从旧标签页手里死而复生
+    mergedEvents.push(ev);
+  }
+  var currentEvents = (current && current.events) || [];
+  for (var m = 0; m < currentEvents.length; m++) {
+    var cId = String(currentEvents[m].id);
+    if (!incomingIds[cId] && !deletedSet[cId]) {
+      // 服务器上有、这次传来的数据里却没有、也没被明确删除过 —— 判定为旧标签页覆盖导致的意外消失，补回去
+      mergedEvents.push(currentEvents[m]);
+    }
+  }
+  payload.events = mergedEvents;
+  payload._deletedIds = deletedIds; // 延续保留"已删除名单"，不然下次保存又会把它冲掉
+
+  writeStoredAppData_(payload);
+  return jsonOutput({ success: true });
+}
+
+// 管理员点"删除活动"时调用：立刻、直接地从服务器现有数据里拿掉这一个活动，
+// 并把它的ID记进"已删除名单"，这样就算别的旧标签页还留着这个活动、之后保存时又传了回来，
+// 上面 saveAppData() 里的过滤逻辑也会把它挡掉，不会死而复生
+function deleteEventServer(eventId) {
+  var current = readStoredAppData_() || {};
+  var id = String(eventId);
+  current.events = (current.events || []).filter(function (e) { return String(e.id) !== id; });
+  current._deletedIds = current._deletedIds || [];
+  if (current._deletedIds.indexOf(id) === -1) current._deletedIds.push(id);
+  writeStoredAppData_(current);
   return jsonOutput({ success: true });
 }
 
