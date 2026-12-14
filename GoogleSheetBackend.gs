@@ -21,6 +21,7 @@
  */
 
 const APP_DATA_SHEET_NAME = "AppData";
+const EVENTS_SHEET_NAME = "活动数据";
 const REG_SHEET_NAME = "报名记录";
 const REVIEW_SHEET_NAME = "评价";
 const MEMBER_SHEET_NAME = "会员";
@@ -222,31 +223,188 @@ function getAppDataSheet_() {
   return sheet;
 }
 
-function getAppData(callback) {
-  var sheet = getAppDataSheet_();
-  var rows = sheet.getDataRange().getValues();
-  var payload = null;
+function getEventsSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(EVENTS_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(EVENTS_SHEET_NAME);
+    sheet.appendRow(["活动ID", "活动数据(JSON)", "更新时间"]);
+    migrateLegacyEventsIfNeeded_(sheet); // 第一次用到这张新表时，把旧数据搬过来一次，见下方说明
+  }
+  return sheet;
+}
+
+// 一次性迁移：这张「活动数据」表是刚新增的，第一次创建出来的时候是空的。
+// 旧版本的活动数据，都还存在 AppData 表"shared"那一行里的 events 字段里，
+// 如果不搬过来，新表一开始就是空的，部署后首页会突然"什么活动都没有"。
+// 所以第一次创建这张表时，自动把旧数据原样读出来，一人一行地搬进新表；
+// 之后新表里已经有数据了（哪怕是搬过来的），就不会再重复触发这个迁移。
+function migrateLegacyEventsIfNeeded_(eventsSheet) {
+  var appDataSheet = getAppDataSheet_();
+  var rows = appDataSheet.getDataRange().getValues();
+  var now = new Date();
   for (var i = 1; i < rows.length; i++) {
     if (rows[i][0] === "shared") {
       var raw = rows[i][1];
-      payload = raw ? JSON.parse(raw) : null;
-      break;
+      if (!raw) return;
+      var legacy;
+      try {
+        legacy = JSON.parse(raw);
+      } catch (err) {
+        return; // 旧数据解析不了就不迁移，避免把半成品数据搬进新表
+      }
+      var legacyEvents = legacy.events || [];
+      for (var k = 0; k < legacyEvents.length; k++) {
+        var ev = legacyEvents[k];
+        eventsSheet.appendRow([String(ev.id), JSON.stringify(ev), now]);
+      }
+      return;
+    }
+  }
+}
+
+/**
+ * 关键修复（2026-12，第二次）：找到了"活动过一会儿自己消失"的真正元凶。
+ *
+ * 之前所有活动（标题、介绍、图片链接、报名名单、评价……全部内容）都挤在
+ * AppData 表"shared"这一行、同一个格子里，存成一大串 JSON 文字。
+ * 但 Google Sheets 规定：单个格子最多只能放 5 万个字符。实测这份数据在
+ * 只有 14 个活动的时候，已经逼近 49180 字符——只差一点点就满了。
+ * 这就是为什么"以前几个月都没事"：活动少的时候，这一大串文字还远没到上限；
+ * 现在活动攒多了、每个活动的介绍和报名名单也越存越长，一旦超过 5 万字符，
+ * 保存这一步会直接失败——而页面上当时已经"看起来加上了"（那是本地显示，
+ * 还没真正存进去），一刷新，读到的还是"上一次没超限、保存成功"的旧数据，
+ * 看起来就像刚加的活动凭空消失了。
+ *
+ * 真正的修复：活动数据不能再无限地往同一个格子里塞。现在改成"每个活动各自
+ * 存一行"（存进新增的「活动数据」表），不管活动再怎么增加、介绍写得再长，
+ * 都不会再撞到这个格子字数的上限；而且不同活动的保存互不牵连，也顺带让
+ * 之前"旧标签页覆盖"那个问题更彻底地没有后顾之忧。
+ * 公司介绍/Logo/相册/活跃会员数/联系方式这些体积很小的内容，继续留在
+ * AppData 表"shared"这一行即可，完全不会有超限风险。
+ */
+function readAllEvents_() {
+  var sheet = getEventsSheet_();
+  var rows = sheet.getDataRange().getValues();
+  var list = [];
+  for (var i = 1; i < rows.length; i++) {
+    var id = rows[i][0];
+    var raw = rows[i][1];
+    if (!id || !raw) continue;
+    try {
+      list.push({ event: JSON.parse(raw), updatedAt: rows[i][2] });
+    } catch (err) {
+      // 万一某一行数据损坏了，跳过这一条就好，不要让整个活动列表都读不出来
+    }
+  }
+  // 按"最后更新时间"从新到旧排，跟以前"新活动排最前面"的习惯保持一致
+  list.sort(function (a, b) {
+    var ta = a.updatedAt instanceof Date ? a.updatedAt.getTime() : 0;
+    var tb = b.updatedAt instanceof Date ? b.updatedAt.getTime() : 0;
+    return tb - ta;
+  });
+  return list.map(function (x) { return x.event; });
+}
+
+// 把"最终应该长这样"的一份活动列表写回「活动数据」表：已有的活动各自更新自己那一行，
+// 新活动新增一行；服务器上原本有、但这份最终名单里确实不该再留着的（真正被判定要
+// 删除的）活动，才会把对应的行删掉——不会因为某个标签页数据不全，就牵连到别的活动。
+function writeAllEvents_(events) {
+  var sheet = getEventsSheet_();
+  var rows = sheet.getDataRange().getValues();
+  var rowIndexById = {};
+  for (var i = 1; i < rows.length; i++) {
+    var id = rows[i][0];
+    if (id) rowIndexById[String(id)] = i + 1; // 表格行号从1开始
+  }
+
+  var keepIds = {};
+  var now = new Date();
+  for (var k = 0; k < events.length; k++) {
+    var ev = events[k];
+    var evId = String(ev.id);
+    keepIds[evId] = true;
+    var json = JSON.stringify(ev);
+    if (rowIndexById[evId]) {
+      sheet.getRange(rowIndexById[evId], 2).setValue(json);
+      sheet.getRange(rowIndexById[evId], 3).setValue(now);
+    } else {
+      sheet.appendRow([evId, json, now]);
     }
   }
 
-  // 关键修复：不要直接信任存进 AppData 里的"已报名人数"（那个数字有可能因为
+  // 删掉"确实不该再保留"的行；从下往上删，避免删除时行号错位
+  var toDelete = [];
+  for (var idStr in rowIndexById) {
+    if (!keepIds[idStr]) toDelete.push(rowIndexById[idStr]);
+  }
+  toDelete.sort(function (a, b) { return b - a; });
+  for (var d = 0; d < toDelete.length; d++) {
+    sheet.deleteRow(toDelete[d]);
+  }
+}
+
+// 读出"共享小字段"：公司介绍/Logo/相册/活跃会员数/联系方式二维码/已删除活动名单。
+// 这些体积都很小，继续放在 AppData 表"shared"这一行就好，不会有格子超限的风险
+// （真正会越堆越大的活动数据，已经单独搬到上面的「活动数据」表了）
+function readSharedFields_() {
+  var sheet = getAppDataSheet_();
+  var rows = sheet.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    if (rows[i][0] === "shared") {
+      var raw = rows[i][1];
+      return raw ? JSON.parse(raw) : {};
+    }
+  }
+  return {};
+}
+
+function writeSharedFields_(fields) {
+  var sheet = getAppDataSheet_();
+  var rows = sheet.getDataRange().getValues();
+  var rowIndex = -1;
+  for (var i = 1; i < rows.length; i++) {
+    if (rows[i][0] === "shared") {
+      rowIndex = i + 1;
+      break;
+    }
+  }
+  var json = JSON.stringify(fields);
+  if (rowIndex === -1) {
+    sheet.appendRow(["shared", json, new Date()]);
+  } else {
+    sheet.getRange(rowIndex, 2).setValue(json);
+    sheet.getRange(rowIndex, 3).setValue(new Date());
+  }
+}
+
+function getAppData(callback) {
+  var shared = readSharedFields_();
+  var events = readAllEvents_();
+
+  // 关键修复：不要直接信任存进活动数据里的"已报名人数"（那个数字有可能因为
   // 多设备/多次保存时机不同而被旧数据覆盖、跟真实情况脱节）。
   // 每次读取时，都用「报名记录」表里的真实数据重新算一遍，确保显示的数字
   // 永远和真正判断"还有没有名额"时用的是同一份依据，不会再对不上。
-  if (payload && payload.events && payload.events.length) {
+  if (events.length) {
     var regCounts = computeRegCounts_();
-    for (var j = 0; j < payload.events.length; j++) {
-      var eid = String(payload.events[j].id);
+    for (var j = 0; j < events.length; j++) {
+      var eid = String(events[j].id);
       if (regCounts.hasOwnProperty(eid)) {
-        payload.events[j].reg = regCounts[eid];
+        events[j].reg = regCounts[eid];
       }
     }
   }
+
+  var payload = {
+    intro: shared.intro,
+    introEn: shared.introEn,
+    logo: shared.logo,
+    photos: shared.photos,
+    activeMembers: shared.activeMembers,
+    contacts: shared.contacts,
+    events: events,
+  };
 
   var json = JSON.stringify({ success: true, data: payload });
 
@@ -345,60 +503,18 @@ function handleCheckin(data) {
   return jsonOutput({ success: false, message: "未找到匹配的报名记录" });
 }
 
-// 读取 AppData 表里现在真正存着的那份数据（不经过任何合并处理，就是服务器上的原始现状）
-function readStoredAppData_() {
-  var sheet = getAppDataSheet_();
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (rows[i][0] === "shared") {
-      var raw = rows[i][1];
-      return raw ? JSON.parse(raw) : null;
-    }
-  }
-  return null;
-}
-
-// 把一份数据整个写进 AppData 表的 "shared" 这一行（找不到就新建一行）
-function writeStoredAppData_(payload) {
-  var sheet = getAppDataSheet_();
-  var rows = sheet.getDataRange().getValues();
-  var rowIndex = -1;
-  for (var i = 1; i < rows.length; i++) {
-    if (rows[i][0] === "shared") {
-      rowIndex = i + 1; // 表格行号从1开始
-      break;
-    }
-  }
-  var json = JSON.stringify(payload);
-  if (rowIndex === -1) {
-    sheet.appendRow(["shared", json, new Date()]);
-  } else {
-    sheet.getRange(rowIndex, 2).setValue(json);
-    sheet.getRange(rowIndex, 3).setValue(new Date());
-  }
-}
-
 /**
- * 关键修复（2026-12）：解决"刚添加的活动，过一会儿自己消失"的问题。
+ * 保存共享数据：事件列表现在逐个单独写进「活动数据」表（见上面 writeAllEvents_），
+ * 不会再整份塞进一个格子、撞上 5 万字符的上限。
  *
- * 根本原因：App 每次有任何改动（哪怕只是客人报名时顺手更新一下已报名人数）
- * 都会把当前这个浏览器标签页内存里的"整份活动列表"原样覆盖写回这张表。
- * 如果某个标签页是在新活动被加进去"之前"就已经打开、一直没刷新，
- * 它后来做任何改动都会用它那份"旧的、还没有新活动"的列表把新活动悄悄冲掉。
- *
- * 修复思路：保存时不再无条件相信、覆盖传过来的数据，而是先跟服务器上
- * 现在真正存着的数据做一次比对：
- *   1）服务器上有、但这次传来的数据里没有的活动 —— 只要不是被"明确删除"过的，
- *      就自动把它补回去（这就是防止新活动消失的关键）；
- *   2）如果某个活动是被管理员通过"删除"按钮明确删除过的（见 deleteEventServer），
- *      那即使某个还没刷新的旧标签页手里还留着这个活动、之后又把它传回来，
- *      也会被过滤掉，不会死而复生。
- * "明确删除过的活动ID列表"随这份数据一起存在 payload._deletedIds 里，
- * 前端不认识这个字段，会直接忽略，所以每次合并时都要把它原样保留、延续下去。
+ * 同时保留"旧标签页覆盖保护"：不直接相信、覆盖传过来的活动列表，而是先跟服务器上
+ * 现在真正存着的活动比对一次——服务器有、这次没传来、也没被明确删除过的活动，自动补回去；
+ * 真正被"删除活动"按钮删除过的（见 deleteEventServer），即使旧标签页又把它传回来，
+ * 也会被过滤掉，不会死而复生。
  */
 function saveAppData(payload) {
-  var current = readStoredAppData_();
-  var deletedIds = (current && current._deletedIds) || [];
+  var shared = readSharedFields_();
+  var deletedIds = shared._deletedIds || [];
   var deletedSet = {};
   for (var d = 0; d < deletedIds.length; d++) deletedSet[String(deletedIds[d])] = true;
 
@@ -412,7 +528,7 @@ function saveAppData(payload) {
     if (deletedSet[evId]) continue; // 这个活动已经被明确删除过，不让它从旧标签页手里死而复生
     mergedEvents.push(ev);
   }
-  var currentEvents = (current && current.events) || [];
+  var currentEvents = readAllEvents_();
   for (var m = 0; m < currentEvents.length; m++) {
     var cId = String(currentEvents[m].id);
     if (!incomingIds[cId] && !deletedSet[cId]) {
@@ -420,23 +536,35 @@ function saveAppData(payload) {
       mergedEvents.push(currentEvents[m]);
     }
   }
-  payload.events = mergedEvents;
-  payload._deletedIds = deletedIds; // 延续保留"已删除名单"，不然下次保存又会把它冲掉
+  writeAllEvents_(mergedEvents);
 
-  writeStoredAppData_(payload);
+  writeSharedFields_({
+    intro: payload.intro,
+    introEn: payload.introEn,
+    logo: payload.logo,
+    photos: payload.photos,
+    activeMembers: payload.activeMembers,
+    contacts: payload.contacts,
+    _deletedIds: deletedIds, // 延续保留"已删除名单"，不然下次保存又会把它冲掉
+  });
+
   return jsonOutput({ success: true });
 }
 
-// 管理员点"删除活动"时调用：立刻、直接地从服务器现有数据里拿掉这一个活动，
+// 管理员点"删除活动"时调用：立刻把这一行从「活动数据」表里删掉，
 // 并把它的ID记进"已删除名单"，这样就算别的旧标签页还留着这个活动、之后保存时又传了回来，
 // 上面 saveAppData() 里的过滤逻辑也会把它挡掉，不会死而复生
 function deleteEventServer(eventId) {
-  var current = readStoredAppData_() || {};
   var id = String(eventId);
-  current.events = (current.events || []).filter(function (e) { return String(e.id) !== id; });
-  current._deletedIds = current._deletedIds || [];
-  if (current._deletedIds.indexOf(id) === -1) current._deletedIds.push(id);
-  writeStoredAppData_(current);
+
+  var shared = readSharedFields_();
+  shared._deletedIds = shared._deletedIds || [];
+  if (shared._deletedIds.indexOf(id) === -1) shared._deletedIds.push(id);
+  writeSharedFields_(shared);
+
+  var remaining = readAllEvents_().filter(function (e) { return String(e.id) !== id; });
+  writeAllEvents_(remaining);
+
   return jsonOutput({ success: true });
 }
 
